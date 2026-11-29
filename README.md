@@ -16,9 +16,15 @@ The interface starts in English. You can choose French, Italian, Spanish, Portug
 
 1. Run `Scripts/build-app.sh`, then open `.build/NXNative Flex.app`.
 2. Pick the recommended engine revision from the **Engine** menu. The same menu lists recent revisions and lets you return to the previous one.
-3. In **Prepare**, select **Build a game** and choose the game files or their folder. Add any updates and DLC alongside the base game. For encrypted formats, select your own local `prod.keys` from **Keys**.
+3. In **Prepare**, select **Build a game** and choose the game files or their folder. Add any updates and DLC alongside the base game. For encrypted formats, use the official signed build. Open **Keys**, import your own `prod.keys` under **Manage key versions**, and select the version to use.
 4. Set the target, game language, export folder, and any advanced options. For iPhone or iPad builds, select your Xcode development team and optionally choose a physical device for installation. **Build profiles** saves reusable settings, and each queued job keeps its own settings and NxNative revision.
 5. Select **Add to queue**. Open **Queue** in the bottom bar and select **Run queue**. You can close the panel while the build runs. If an export was saved for recovery, reconnect the destination volume and choose **Recover export** in the queue. If the volume is mounted at a different path, use **Locate export folder** from the recovery menu and select the original export folder. **Forget recovery entry** removes the entry and preserves its files. After exporting, open a job’s actions to locate the file or install the IPA on a compatible device.
+
+If you previously added key files by path, use **Keys → Import existing keys** to import those versions into the local macOS Keychain. Profiles and queued builds keep their selected version. The original files stay in place.
+
+Flex keeps the previous settings format until it verifies a Keychain import. Once that happens, use the newer release to continue any pending imports and to edit the key catalogue.
+
+Local development builds use their own settings and cache. Open the official signed build to migrate keys from an earlier release.
 
 ## Import an IPA
 
@@ -37,6 +43,22 @@ Advanced options depend on the game. Use your own games and keys. See [verificat
 Community contributions are welcome. [Open an issue](https://github.com/Romain04240/nxnative-flex/issues) to report a bug, suggest a feature, or share a compatibility result. Pull requests for fixes, translations, tests, and documentation are welcome.
 
 Include your macOS and Xcode versions, the NxNative revision, and the steps to reproduce a problem. Remove personal paths and signing information from logs before sharing, and keep game files, keys, and provisioning profiles private. Run `swift test` before submitting changes.
+
+### Developer ID signing and Keychain updates
+
+For an official release, pass a staged app, its Developer ID provisioning profile, and the signing certificate's SHA-1 fingerprint to `Scripts/sign-distribution-app.sh`. The script enforces the official Keychain identity and checks the profile expiration before signing.
+
+Run the signed update test with the Developer ID profile and certificate installed for the official app.
+
+```sh
+Scripts/test-keychain-update.sh /path/to/Flex.provisionprofile CERT_SHA1
+```
+
+The test installs a frozen v1 and a v2 built from the current Flex code, each from its signed DMG. The v2 fixture adds a test suffix to the service used by a default Flex Keychain store. It removes the synthetic entry when finished. To check a signing renewal, append the updated profile path and its certificate fingerprint.
+
+Set `FLEX_SMOKE_MUTATE_SERVICE=1` to change only the default service in a temporary copy of the v2 source. Expect exit code 1 and the message `Version 2 could not find the synthetic item.`
+
+Set `FLEX_SMOKE_FAIL_SECOND_MOUNT=1` to force a mounting error after v1 has stored the test entry. Expect a nonzero exit and confirmation that v1 removed the synthetic item.
 
 ## Credits
 

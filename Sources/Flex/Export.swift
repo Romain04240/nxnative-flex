@@ -82,7 +82,7 @@ struct ExportJournal {
         }
         try JSONEncoder().encode(request).write(to: url, options: .atomic)
         do {
-            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         } catch {
             try? fm.removeItem(at: url)
             throw error

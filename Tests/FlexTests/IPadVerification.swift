@@ -57,14 +57,17 @@ final class IPadVerification: XCTestCase {
         let paths = FlexPaths(support: URL(fileURLWithPath: root).appendingPathComponent("Support"),
                               cache: URL(fileURLWithPath: root).appendingPathComponent("Cache"))
         let session = CommandSession()
-        let builder = Builder(paths: paths)
+        let vault = TestKeyVault()
+        let keyID = UUID()
+        try vault.insert(KeyMaterial.readFile(URL(fileURLWithPath: key)), for: keyID)
+        let builder = Builder(paths: paths, vault: vault)
         let device = try await builder.devices(session).first { $0.id == iPad }
         let selected = try XCTUnwrap(device, "iPad must be visible in CoreDevice")
         let engine = try await Engine(paths: paths).install(.recommended, using: session,
             status: { print($0); fflush(stdout) }, log: { _ in })
         let revision = try XCTUnwrap(engine.active)
         var options = BuildOptions(platform: .mobile, language: .french, destination: output,
-                                   key: key, team: team, device: selected)
+                                   team: team, device: selected, keyID: keyID)
         options.bundleIdentifier = env["FLEX_IPAD_BUNDLE_ID"]
         let game = Job(id: UUID(), name: env["FLEX_IPAD_GAME_NAME"] ?? "NXNative Flex iPad Test",
                        inputs: [input], options: options, revision: revision, state: .running)

@@ -22,12 +22,13 @@ final class CommandSession: @unchecked Sendable {
 
     func run(
         _ executable: String, _ arguments: [String], directory: URL? = nil,
-        environment: [String: String] = [:], check: (() throws -> Void)? = nil, line: @escaping (String) -> Void = { _ in }
+        environment: [String: String] = [:], captureOutput: Bool = true, input: Data? = nil,
+        check: (() throws -> Void)? = nil, line: @escaping (String) -> Void = { _ in }
     ) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(with: Result {
-                    try self.execute(executable, arguments, directory, environment, check, line)
+                    try self.execute(executable, arguments, directory, environment, captureOutput, input, check, line)
                 })
             }
         }
@@ -35,14 +36,16 @@ final class CommandSession: @unchecked Sendable {
 
     private func execute(
         _ executable: String, _ arguments: [String], _ directory: URL?,
-        _ environment: [String: String], _ check: (() throws -> Void)?, _ line: (String) -> Void
+        _ environment: [String: String], _ captureOutput: Bool, _ input: Data?,
+        _ check: (() throws -> Void)?, _ line: (String) -> Void
     ) throws -> String {
         let pipe = Pipe()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.currentDirectoryURL = directory
-        process.standardInput = FileHandle.nullDevice
+        let writePipe = input.map { _ in Pipe() }
+        process.standardInput = writePipe.map { $0 as Any } ?? FileHandle.nullDevice
         process.standardOutput = pipe
         process.standardError = pipe
         let archiveAndPython = ["ZIP", "ZIPOPT", "UNZIP", "UNZIPOPT", "PYTHONPATH", "PYTHONHOME"]
@@ -58,6 +61,11 @@ final class CommandSession: @unchecked Sendable {
             if stopped { throw CancellationError() }
             try process.run()
             child = process
+        }
+        if let input, let writer = writePipe?.fileHandleForWriting {
+            _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+            try? writer.write(contentsOf: input)
+            try? writer.close()
         }
 
         let reader = pipe.fileHandleForReading
@@ -82,7 +90,7 @@ final class CommandSession: @unchecked Sendable {
             if cancelled || failure != nil {
                 if stoppingSince == nil { stoppingSince = now }
                 // NxNative's supervisor waits five seconds before escalation and up to two more for its tools to exit.
-                let grace: TimeInterval = runsNxNativeBuild ? 9 : 5
+                let grace: TimeInterval = input != nil ? 24 : (runsNxNativeBuild ? 9 : 5)
                 if now - (stoppingSince ?? now) > grace, process.isRunning {
                     _ = Darwin.kill(process.processIdentifier, SIGKILL)
                 }
@@ -107,8 +115,10 @@ final class CommandSession: @unchecked Sendable {
             if ready == 0 { continue }
             let data = reader.availableData
             if data.isEmpty { eof = true; continue }
-            tail.append(data)
-            if tail.count > 2_000_000 { tail.removeFirst(tail.count - 2_000_000) }
+            if captureOutput {
+                tail.append(data)
+                if tail.count > 2_000_000 { tail.removeFirst(tail.count - 2_000_000) }
+            }
             pending.append(data)
             while let newline = pending.firstIndex(of: 10) {
                 line(String(decoding: pending[..<newline], as: UTF8.self))

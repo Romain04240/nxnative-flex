@@ -109,6 +109,8 @@ private struct FlexWindow: View {
     @AppStorage("preparationMode") private var prepareMode: PrepareMode = .game
     @State private var signingProfile: URL?
     @State private var showQueue = false
+    @State private var showKeyVersions = false
+    @State private var keyRevisionApproval: Job?
     @State private var queueRemoval: QueueRemoval?
     @State private var queueHeight: CGFloat = 0
     @FocusState private var queueButtonFocused: Bool
@@ -120,6 +122,12 @@ private struct FlexWindow: View {
             VStack(spacing: 0) {
                 header(scroll)
                 if let error = store.configurationError ?? store.error { errorBanner(error) }
+                if store.keyCleanupPending {
+                    HStack {
+                        Label(label("Private key cleanup is pending."), systemImage: "exclamationmark.circle")
+                        Button(label("Retry")) { store.retryKeyCleanup() }.disabled(store.busy)
+                    }.padding(.vertical, 6)
+                }
                 GeometryReader { viewport in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
@@ -150,6 +158,7 @@ private struct FlexWindow: View {
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.busy)
+        .sheet(isPresented: $showKeyVersions) { KeyCatalogueView(store: store, language: language) }
     }
 
     private func errorBanner(_ error: String) -> some View {
@@ -243,19 +252,19 @@ private struct FlexWindow: View {
 
     private var keyMenu: some View {
         Menu {
-            Picker(label("Selected key"), selection: option(\.key)) {
-                Text(label("None")).tag("")
-                if !store.options.key.isEmpty, !store.configuration.keys.contains(store.options.key) {
-                    Text(URL(fileURLWithPath: store.options.key).lastPathComponent).tag(store.options.key)
+            Picker(label("Selected key"), selection: option(\.keyID)) {
+                Text(label("None")).tag(UUID?.none)
+                ForEach(store.configuration.versions.filter { $0.ready || $0.id == store.options.keyID }) { version in
+                    Text(version.name).tag(Optional(version.id)).disabled(!version.ready)
                 }
-                ForEach(store.configuration.keys, id: \.self) { path in
-                    Text(URL(fileURLWithPath: path).lastPathComponent).help(path).tag(path)
-                }
-            }.pickerStyle(.inline)
+            }.pickerStyle(.inline).disabled(store.busy || !store.canWriteConfiguration)
             Divider()
-            Button(label("Add…")) { chooseKey() }
-            Button(label("Remove selected key")) { store.removeSelectedKey() }.disabled(store.options.key.isEmpty)
-        } label: { Label(label("Keys"), systemImage: store.options.key.isEmpty ? "key" : "key.fill") }
+            if store.canMigrateKeys {
+                Button(label("Import existing keys")) { Task { await store.migrateLegacyKeys() } }
+                    .disabled(store.busy || !store.canWriteConfiguration)
+            }
+            Button(label("Manage key versions…")) { showKeyVersions = true }
+        } label: { Label(label("Keys"), systemImage: store.options.keyID == nil ? "key" : "key.fill") }
         .fixedSize(horizontal: true, vertical: false)
     }
 
@@ -809,6 +818,14 @@ private struct FlexWindow: View {
         } message: { removal in
             Text(label(removal.isRecovery ? "The files are kept." : "The files are kept. You can recover an available export from the queue."))
         }
+        .alert(label("Allow this NxNative revision to read the build key?"),
+               isPresented: Binding(get: { keyRevisionApproval != nil }, set: { if !$0 { keyRevisionApproval = nil } }),
+               presenting: keyRevisionApproval) { job in
+            Button(label("Allow")) { store.approveKeyRevision(job) }
+            Button(label("Cancel"), role: .cancel) {}
+        } message: { job in
+            Text(job.revision.sha)
+        }
     }
 
     private func queueRow(_ job: Job) -> some View {
@@ -828,6 +845,10 @@ private struct FlexWindow: View {
                      ? "\(job.options.platform.rawValue) · \(job.options.language.label) · \(job.revision.short)"
                      : label("Imported IPA"))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                if let keyName = job.keyVersionName ?? store.configuration.versions.first(where: { $0.id == job.options.keyID })?.name {
+                    Label(keyName, systemImage: "key").font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 if !active, let installed = job.installed {
                     let result = label(installed ? "Installed on device" : "IPA exported, installation incomplete")
                     Label(installed ? [result, job.installedDevice?.name].compactMap { $0 }.joined(separator: " · ") : result,
@@ -873,6 +894,20 @@ private struct FlexWindow: View {
             }
             if job.artifact == nil, [.failed, .cancelled, .interrupted].contains(job.state) {
                 Button(label("Retry")) { store.retry(job.id) }
+            }
+            if job.canChooseBuildKey {
+                let versions = store.configuration.versions.filter(\.ready)
+                if !versions.isEmpty {
+                    Menu(label("Choose key version")) {
+                        ForEach(versions) { version in
+                            Button(version.name) { store.replaceJobKey(job.id, with: version.id) }
+                        }
+                    }.disabled(store.busy || !store.canWriteConfiguration)
+                }
+                if job.options.keyID != nil, !store.isKeyRevisionApproved(job) {
+                    Button(label("Approve key access…")) { keyRevisionApproval = job }
+                        .disabled(store.busy || !store.canWriteConfiguration)
+                }
             }
             if store.hasUnresolvedExport(job) {
                 Button(label("Remove task and keep export…")) { queueRemoval = .job(job) }
@@ -933,8 +968,8 @@ private struct FlexWindow: View {
                     Text(queueSummary ?? label(store.status)).lineLimit(1)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
-            if store.busy {
-                Button(label("Cancel")) { store.stop() }.disabled(store.status == "Installing on device")
+            if store.canCancel {
+                Button(label("Cancel")) { store.stop() }
             }
         }.font(.caption).padding(12)
     }
@@ -1004,8 +1039,4 @@ private struct FlexWindow: View {
         if panel.runModal() == .OK, let url = panel.url { setOption(\.destination, url.path) }
     }
 
-    private func chooseKey() {
-        let panel = panel(folders: false, multiple: false)
-        if panel.runModal() == .OK, let url = panel.url { store.addKey(url) }
-    }
 }

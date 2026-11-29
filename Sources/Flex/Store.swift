@@ -42,6 +42,32 @@ private final class ConfigurationLease {
     deinit { close(descriptor) }
 }
 
+private struct KeyImportJournal {
+    let file: URL
+
+    func pending() throws -> [KeyVersion] {
+        do { return try JSONDecoder().decode([KeyVersion].self, from: Data(contentsOf: file)) }
+        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return []
+        }
+    }
+
+    func record(_ version: KeyVersion) throws {
+        var imports = try pending()
+        imports.removeAll { $0.id == version.id }
+        imports.append(version)
+        try JSONEncoder().encode(imports).write(to: file, options: .atomic)
+    }
+
+    func finish(_ id: UUID) throws {
+        let imports = try pending()
+        let remaining = imports.filter { $0.id != id }
+        guard remaining.count != imports.count else { return }
+        if remaining.isEmpty { try FileManager.default.removeItem(at: file) }
+        else { try JSONEncoder().encode(remaining).write(to: file, options: .atomic) }
+    }
+}
+
 struct QueueOutcome {
     private var completed = 0
     private var incomplete = 0
@@ -88,18 +114,26 @@ final class FlexStore: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var activeJob: UUID?
     @Published private(set) var canWriteConfiguration = true
+    @Published private(set) var keyCleanupPending = false
 
     private var configurationLease: ConfigurationLease?
     let paths: FlexPaths
+    private let vault: any KeyVault
+    private var keyImports: KeyImportJournal { KeyImportJournal(file: paths.support.appendingPathComponent("key-imports.json")) }
     private var manager: Engine { Engine(paths: paths) }
-    private var builder: Builder { Builder(paths: paths) }
+    private var builder: Builder { Builder(paths: paths, vault: vault) }
     private var session: CommandSession?
     private var generation: UUID?
     var options: BuildOptions { configuration.options }
+    var canCancel: Bool { session != nil && status != "Installing on device" }
+    var canMigrateKeys: Bool {
+        configuration.hasLegacyKeys || configuration.versions.contains { $0.legacyPath != nil && $0.removing != true }
+    }
     var engineLog: URL { paths.logs.appendingPathComponent("Moteur.log") }
 
-    init(paths: FlexPaths = FlexPaths()) {
+    init(paths: FlexPaths = FlexPaths(), vault: any KeyVault = KeychainKeys()) {
         self.paths = paths
+        self.vault = vault
         do {
             configurationLease = try ConfigurationLease(directory: paths.support)
         } catch {
@@ -107,6 +141,7 @@ final class FlexStore: ObservableObject {
             configurationError = error.localizedDescription
             return
         }
+        retryKeyCleanup()
         let journal = ExportJournal(paths: paths)
         do {
             try journal.clearReinstalls()
@@ -116,16 +151,19 @@ final class FlexStore: ObservableObject {
         do {
             if FileManager.default.fileExists(atPath: paths.config.path) {
                 configuration = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: paths.config))
-                var recovered = configuration
-                for index in recovered.jobs.indices {
-                    if recovered.jobs[index].state == .running {
-                        recovered.jobs[index].state = .interrupted
-                    }
-                    do { try journal.clearAttempt(recovered.jobs[index]) }
-                    catch { self.error = error.localizedDescription }
-                }
-                if recovered.jobs.map(\.state) != configuration.jobs.map(\.state) { save(recovered) }
             }
+            var recovered = configuration
+            let known = Set(recovered.versions.map(\.id))
+            recovered.versions.append(contentsOf: try keyImports.pending().filter { !known.contains($0.id) })
+            for index in recovered.jobs.indices {
+                if recovered.jobs[index].state == .running {
+                    recovered.jobs[index].state = .interrupted
+                }
+                do { try journal.clearAttempt(recovered.jobs[index]) }
+                catch { self.error = error.localizedDescription }
+            }
+            if recovered.jobs.map(\.state) != configuration.jobs.map(\.state) { save(recovered) }
+            else { configuration = recovered }
         } catch {
             canWriteConfiguration = false
             configurationError = error.localizedDescription
@@ -133,17 +171,20 @@ final class FlexStore: ObservableObject {
         do { engine = try manager.selection() } catch { self.error = error.localizedDescription }
     }
 
-    private func save(_ next: Configuration) {
-        guard canWriteConfiguration else { return }
+    @discardableResult
+    private func save(_ next: Configuration) -> Bool {
+        guard canWriteConfiguration else { return false }
         do {
             try FileManager.default.createDirectory(at: paths.support, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(next).write(to: paths.config, options: .atomic)
             configuration = next
+            return true
         } catch {
             canWriteConfiguration = false
             configurationError = error.localizedDescription
+            return false
         }
     }
 
@@ -153,23 +194,234 @@ final class FlexStore: ObservableObject {
         save(next)
     }
 
-    func addKey(_ url: URL) {
-        guard FileManager.default.isReadableFile(atPath: url.path),
-              (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
-            error = "Choose a readable prod.keys file."
-            return
+    func addKey(_ url: URL, name: String) async {
+        await manageKeys {
+            let name = try Self.keyName(name)
+            try await importKey(KeyVersion(name: name, selectOnImport: true), from: url)
         }
+    }
+
+    @discardableResult
+    func resumeKeyImport(_ version: KeyVersion, file: URL? = nil) async -> Bool {
+        var changeFile = false
+        await manageKeys {
+            guard let current = configuration.versions.first(where: { $0.id == version.id }),
+                  current.importedAt == nil, current.removing != true else { return }
+            if file == nil {
+                let vault = self.vault
+                let id = current.id
+                guard try await Task.detached(operation: { try vault.read(id) }).value != nil else {
+                    changeFile = true
+                    return
+                }
+            }
+            try await importKey(current, from: file, recoverExisting: file == nil)
+        }
+        return changeFile
+    }
+
+    func migrateLegacyKeys() async {
+        await manageKeys {
+            try await prepareLegacyMigration()
+            var firstError: Error?
+            for version in configuration.versions where version.legacyPath != nil && version.removing != true {
+                guard canWriteConfiguration, let path = version.legacyPath else { break }
+                do {
+                    try await importKey(version, from: URL(fileURLWithPath: path), recoverExisting: true)
+                }
+                catch { if firstError == nil { firstError = error } }
+            }
+            try await refreshJobKeyRequirements()
+            if let firstError { throw firstError }
+        }
+    }
+
+    func retryKeyCleanup() {
+        keyCleanupPending = !KeyUse(cache: paths.cache).recover()
+    }
+
+    private func prepareLegacyMigration() async throws {
+        guard configuration.hasLegacyKeys else { return }
+        let vault = self.vault
+        _ = try await Task.detached { try vault.read(UUID()) }.value
         var next = configuration
-        if !next.keys.contains(url.path) { next.keys.append(url.path) }
-        next.options.key = url.path
+        _ = next.stageLegacyKeys()
+        if next.versions != configuration.versions, !save(next) {
+            throw FlexError("Could not save the key catalogue.")
+        }
+    }
+
+    private func refreshJobKeyRequirements(for ids: Set<UUID>? = nil) async throws {
+        let jobs = configuration.jobs.filter {
+            $0.importedIPA == nil && $0.artifact == nil && $0.state != .finished && (ids?.contains($0.id) ?? true)
+        }
+        let checkedJobs = Set(jobs.map(\.id))
+        let requirements = await Task.detached {
+            var result: [UUID: Bool] = [:]
+            for job in jobs {
+                if let sources = try? Builder.sourceURLs(job.inputs) { result[job.id] = Builder.needsKey(sources) }
+            }
+            return result
+        }.value
+        var next = configuration
+        var changed = false
+        for index in next.jobs.indices where checkedJobs.contains(next.jobs[index].id) {
+            let needsKey = requirements[next.jobs[index].id]
+            if next.jobs[index].needsBuildKey != needsKey {
+                next.jobs[index].needsBuildKey = needsKey
+                changed = true
+            }
+            if needsKey == false, next.jobs[index].options.keyID != nil {
+                next.jobs[index].options.keyID = nil
+                next.jobs[index].approvedKeyID = nil
+                changed = true
+            }
+        }
+        if changed, !save(next) { throw FlexError("Could not save the key catalogue.") }
+    }
+
+    func renameKey(_ id: UUID, to name: String) {
+        guard !busy, canWriteConfiguration,
+              let index = configuration.versions.firstIndex(where: { $0.id == id && $0.removing != true }) else { return }
+        do {
+            var next = configuration
+            let name = try Self.keyName(name)
+            try checkKeyName(name, excluding: id)
+            next.versions[index].name = name
+            save(next)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func keyUsage(_ id: UUID) -> (profiles: Int, jobs: Int) {
+        let legacyPath = configuration.versions.first { $0.id == id }?.legacyPath
+        return (configuration.profiles.filter { Self.referencesKey($0.options, id: id, legacyPath: legacyPath) }.count,
+         configuration.jobs.filter {
+             Self.referencesKey($0.options, id: id, legacyPath: legacyPath) &&
+             $0.needsBuildKey != false && $0.importedIPA == nil && $0.artifact == nil && $0.state != .finished
+         }.count)
+    }
+
+    private static func referencesKey(_ options: BuildOptions, id: UUID, legacyPath: String?) -> Bool {
+        if let selected = options.keyID { return selected == id }
+        return legacyPath == options.key
+    }
+
+    func replaceProfileKeys(_ id: UUID, with replacement: UUID) {
+        guard !busy, configuration.versions.contains(where: { $0.id == replacement && $0.ready }) else { return }
+        var next = configuration
+        for index in next.profiles.indices where next.profiles[index].options.keyID == id {
+            next.profiles[index].options.keyID = replacement
+        }
         save(next)
     }
 
-    func removeSelectedKey() {
+    func removeKey(_ id: UUID) async {
+        await manageKeys {
+            guard let index = configuration.versions.firstIndex(where: { $0.id == id }) else { return }
+            let legacyPath = configuration.versions[index].legacyPath
+            let referencingJobs = Set(configuration.jobs.filter {
+                Self.referencesKey($0.options, id: id, legacyPath: legacyPath)
+            }.map(\.id))
+            try await refreshJobKeyRequirements(for: referencingJobs)
+            guard canWriteConfiguration else { return }
+            let usage = keyUsage(id)
+            guard usage.profiles == 0, usage.jobs == 0 else {
+                throw FlexError("Choose another key for the profiles and tasks using this version.")
+            }
+            var next = configuration
+            let name = next.versions[index].name
+            next.versions[index].removing = true
+            if next.options.keyID == id { next.options.keyID = nil }
+            for i in next.jobs.indices where next.jobs[i].options.keyID == id {
+                next.jobs[i].keyVersionName = name
+                next.jobs[i].options.keyID = nil
+                next.jobs[i].approvedKeyID = nil
+            }
+            guard save(next) else { return }
+            let vault = self.vault
+            try await Task.detached { try vault.remove(id) }.value
+            try keyImports.finish(id)
+            next = configuration
+            next.versions.removeAll { $0.id == id }
+            save(next)
+        }
+    }
+
+    private static func keyName(_ input: String) throws -> String {
+        let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.utf8.count <= 120, name.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw FlexError("Enter a valid name for the key version.")
+        }
+        return name
+    }
+
+    private func checkKeyName(_ name: String, excluding id: UUID) throws {
+        if configuration.versions.contains(where: { $0.id != id && $0.name == name }) {
+            throw FlexError("Choose a different name for this key version.")
+        }
+    }
+
+    private func manageKeys(_ action: () async throws -> Void) async {
+        guard !busy, canWriteConfiguration else { return }
+        busy = true
+        status = ""
+        error = nil
+        defer { busy = false }
+        do { try await action() }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func importKey(_ version: KeyVersion, from file: URL?, recoverExisting: Bool = false) async throws {
+        let vault = self.vault
+        let installed = configuration.versions.filter(\.ready).map(\.id)
+        let (data, duplicate) = try await Task.detached {
+            // A previous attempt may have written the item before the catalogue was saved.
+            let existing = try vault.read(version.id)
+            let data: Data
+            if recoverExisting, let existing { data = existing }
+            else if let file { data = try KeyMaterial.readFile(file) }
+            else { throw FlexError("Choose a readable prod.keys file.") }
+            if let existing, existing != data { throw KeychainKeyError.conflict }
+            for id in installed where try vault.read(id) == data { return (data, id as UUID?) }
+            return (data, nil as UUID?)
+        }.value
         var next = configuration
-        next.keys.removeAll { $0 == next.options.key }
-        next.options.key = ""
-        save(next)
+        if let duplicate {
+            next.commitKeyCatalogue()
+            next.replaceKeyReferences(version.id, with: duplicate)
+            if version.selectOnImport == true { next.options.keyID = duplicate }
+            if let index = next.versions.firstIndex(where: { $0.id == version.id }) {
+                next.versions[index].legacyPath = nil
+                next.versions[index].removing = true
+                guard save(next) else { return }
+                // An interrupted migration can already have created this duplicate UUID.
+                try await Task.detached { try vault.remove(version.id) }.value
+                try keyImports.finish(version.id)
+                next = configuration
+                next.versions.removeAll { $0.id == version.id }
+            }
+            save(next)
+            return
+        }
+        if !next.versions.contains(where: { $0.id == version.id }) {
+            try checkKeyName(version.name, excluding: version.id)
+            next.versions.append(version)
+            guard save(next) else { return }
+        }
+        // v0.1.0 can still rewrite configuration.json until the first successful import.
+        try keyImports.record(version)
+        try await Task.detached {
+            try vault.insert(data, for: version.id)
+            guard try vault.read(version.id) == data else { throw KeychainKeyError.conflict }
+        }.value
+        next = configuration
+        next.commitKeyCatalogue()
+        guard let index = next.versions.firstIndex(where: { $0.id == version.id }) else { return }
+        next.versions[index].legacyPath = nil
+        next.versions[index].importedAt = Date()
+        if version.selectOnImport == true { next.options.keyID = version.id }
+        next.versions[index].selectOnImport = nil
+        if save(next) { try keyImports.finish(version.id) }
     }
 
     func saveProfile(_ name: String) {
@@ -352,10 +604,18 @@ final class FlexStore: ObservableObject {
             options.bundleIdentifier = options.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
             if options.platform == .mac { options.device = nil }
             let files = inputs.map(\.path)
-            try Builder.validate(inputs: files, options: options)
+            let sources = try Builder.validate(inputs: files, options: options)
+            if Builder.needsKey(sources) {
+                guard configuration.versions.contains(where: { $0.id == options.keyID && $0.ready }) else {
+                    throw FlexError("Import the selected key version before building.")
+                }
+            } else {
+                options.keyID = nil
+                options.key = ""
+            }
             var next = configuration
             next.jobs.append(Job(id: UUID(), name: name, inputs: files, options: options,
-                                 revision: active, state: .waiting))
+                                 revision: active, state: .waiting, needsBuildKey: Builder.needsKey(sources)))
             save(next)
             return canWriteConfiguration
         } catch {
@@ -424,6 +684,29 @@ final class FlexStore: ObservableObject {
             guard [.failed, .cancelled, .interrupted].contains($0.state) else { return }
             $0.state = .waiting
             $0.detail = nil
+        }
+    }
+
+    func replaceJobKey(_ id: UUID, with keyID: UUID) {
+        guard !busy, configuration.versions.contains(where: { $0.id == keyID && $0.ready }) else { return }
+        setJob(id) {
+            guard $0.canChooseBuildKey else { return }
+            $0.options.keyID = keyID
+            $0.approvedKeyID = nil
+            $0.detail = nil
+            $0.state = .waiting
+        }
+    }
+
+    func isKeyRevisionApproved(_ job: Job) -> Bool {
+        job.revision.sha == Revision.recommended.sha || (job.options.keyID != nil && job.approvedKeyID == job.options.keyID)
+    }
+
+    func approveKeyRevision(_ job: Job) {
+        guard !busy, Revision.valid(job.revision.sha) else { return }
+        setJob(job.id) {
+            guard $0.options.keyID == job.options.keyID else { return }
+            $0.approvedKeyID = job.options.keyID
         }
     }
 
@@ -498,7 +781,10 @@ final class FlexStore: ObservableObject {
                 result = try await builder.importIPA(job, request: request, session: session,
                                                      status: onStatus, didPublish: onPublish, line: onLine)
             } else {
-                result = try await builder.build(job, session: session,
+                try await refreshJobKeyRequirements(for: [job.id])
+                guard let current = configuration.jobs.first(where: { $0.id == job.id }) else { return }
+                result = try await builder.build(current, session: session,
+                                                 keyEngineApproved: isKeyRevisionApproved(current),
                                                  status: onStatus, didPublish: onPublish, line: onLine)
             }
             setJob(job.id) {
@@ -509,9 +795,10 @@ final class FlexStore: ObservableObject {
                 $0.detail = result.installationError
             }
         } catch {
+            retryKeyCleanup()
             setJob(job.id) {
                 $0.state = $0.artifact != nil ? .finished : (session.cancelled ? .cancelled : .failed)
-                $0.detail = session.cancelled ? nil : error.localizedDescription
+                $0.detail = keyCleanupPending || !session.cancelled ? error.localizedDescription : nil
             }
         }
         activeJob = nil

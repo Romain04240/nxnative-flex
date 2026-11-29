@@ -51,6 +51,7 @@ struct BuildOptions: Codable, Equatable {
     var gpu: String?
     var prebake: Bool?
     var seenShaders: Bool?
+    var keyID: UUID?
 }
 
 enum JobState: String, Codable {
@@ -66,7 +67,7 @@ struct Job: Codable, Identifiable {
     let id: UUID
     let name: String
     let inputs: [String]
-    let options: BuildOptions
+    var options: BuildOptions
     let revision: Revision
     var state: JobState
     var artifact: String?
@@ -75,22 +76,87 @@ struct Job: Codable, Identifiable {
     var installedDevice: Device?
     var artifactProof: ArtifactProof?
     var importedIPA: IPARequest?
+    var keyVersionName: String?
+    var needsBuildKey: Bool?
+    var approvedKeyID: UUID?
+
+    var canChooseBuildKey: Bool {
+        importedIPA == nil && artifact == nil && state != .finished && state != .running
+    }
 }
 
 struct Profile: Codable, Identifiable {
     var id = UUID()
     let name: String
-    let options: BuildOptions
+    var options: BuildOptions
 }
 
 struct Configuration: Codable {
     var options = BuildOptions()
-    var keys: [String] = []
+    // Older releases require this field. Omit it after conversion so they cannot overwrite the catalogue.
+    var keys: [String]? = []
     var jobs: [Job] = []
     var profiles: [Profile] = []
+    var keyVersions: [KeyVersion]?
+
+    var hasLegacyKeys: Bool {
+        ((keys ?? []) + [options.key] + profiles.map(\.options.key) + jobs.map(\.options.key))
+            .contains { !$0.isEmpty }
+    }
+
+    var versions: [KeyVersion] {
+        get { keyVersions ?? [] }
+        set { keyVersions = newValue }
+    }
+
+    mutating func stageLegacyKeys() -> [String: UUID] {
+        let paths = (keys ?? []) + [options.key] + profiles.map(\.options.key) + jobs.map(\.options.key)
+        var versions = self.versions
+        var byPath: [String: UUID] = [:]
+        for version in versions {
+            if let path = version.legacyPath { byPath[path] = version.id }
+        }
+        var names = Set(versions.map(\.name))
+        for path in paths where !path.isEmpty && byPath[path] == nil {
+            let base = URL(fileURLWithPath: path).lastPathComponent
+            var name = base
+            var number = 2
+            while !names.insert(name).inserted {
+                name = "\(base) (\(number))"
+                number += 1
+            }
+            let version = KeyVersion(name: name, legacyPath: path)
+            versions.append(version)
+            byPath[path] = version.id
+        }
+        self.versions = versions
+        return byPath
+    }
+
+    mutating func commitKeyCatalogue() {
+        let byPath = stageLegacyKeys()
+        func convert(_ options: inout BuildOptions) {
+            options.keyID = options.keyID ?? byPath[options.key]
+            options.key = ""
+        }
+        convert(&options)
+        for index in profiles.indices { convert(&profiles[index].options) }
+        for index in jobs.indices { convert(&jobs[index].options) }
+        keys = nil
+    }
+
+    mutating func replaceKeyReferences(_ id: UUID, with replacement: UUID) {
+        if options.keyID == id { options.keyID = replacement }
+        for index in profiles.indices where profiles[index].options.keyID == id {
+            profiles[index].options.keyID = replacement
+        }
+        for index in jobs.indices where jobs[index].options.keyID == id {
+            jobs[index].options.keyID = replacement
+        }
+    }
 }
 
-struct BuildProgress: Decodable {
+struct BuildProgress: Codable {
     let ev: String
     let name: String?
     let k: Int?
@@ -108,18 +174,25 @@ struct BuildResult {
 
 struct Builder {
     let paths: FlexPaths
+    let vault: any KeyVault
     private let fm = FileManager.default
     static let packages: Set<String> = ["nsp", "xci", "nsz", "xcz", "nup"]
 
-    static func validate(inputs: [String], options: BuildOptions) throws {
+    init(paths: FlexPaths, vault: any KeyVault = KeychainKeys()) {
+        self.paths = paths
+        self.vault = vault
+    }
+
+    static func needsKey(_ sources: [URL]) -> Bool {
+        sources.contains { packages.contains($0.pathExtension.lowercased()) && $0.pathExtension.lowercased() != "nup" }
+    }
+
+    @discardableResult
+    static func validate(inputs: [String], options: BuildOptions) throws -> [URL] {
         let fm = FileManager.default
         let sources = try sourceURLs(inputs)
-        let encrypted = sources.contains { packages.contains($0.pathExtension.lowercased()) && $0.pathExtension.lowercased() != "nup" }
-        if encrypted || !options.key.isEmpty {
-            guard !options.key.isEmpty, fm.isReadableFile(atPath: options.key),
-                  (try? URL(fileURLWithPath: options.key).resolvingSymlinksInPath()
-                    .resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-            else { throw FlexError("Choose a readable prod.keys file.") }
+        if needsKey(sources), options.keyID == nil {
+            throw FlexError("Choose a key version in Keys before building.")
         }
         var destinationDirectory: ObjCBool = false
         guard !options.destination.isEmpty,
@@ -134,6 +207,7 @@ struct Builder {
            options.team.range(of: #"^[A-Z0-9]{10}$"#, options: .regularExpression) == nil {
             throw FlexError("Enter the 10-character Apple development Team ID from Xcode.")
         }
+        return sources
     }
 
     func verifyTools(_ platform: Platform, _ session: CommandSession) async throws {
@@ -162,14 +236,30 @@ struct Builder {
     }
 
     func build(
-        _ job: Job, session: CommandSession, status: @escaping (String) -> Void,
+        _ job: Job, session: CommandSession, keyEngineApproved: Bool = false, status: @escaping (String) -> Void,
         didPublish: @escaping (URL, ArtifactProof?) async throws -> Void, line: @escaping (String) -> Void
     ) async throws -> BuildResult {
-        try Self.validate(inputs: job.inputs, options: job.options)
+        let sources = try Self.validate(inputs: job.inputs, options: job.options)
+        let keyID = Self.needsKey(sources) ? job.options.keyID : nil
         let engine = paths.checkout(job.revision.sha)
         let python = paths.python(job.revision.sha)
         guard Revision.valid(job.revision.sha), fm.isExecutableFile(atPath: python.path) else {
             throw FlexError("Install the NxNative revision pinned to this job.")
+        }
+        let script = engine.appendingPathComponent("scripts/build_ipa_from_nsp.py")
+        if keyID != nil {
+            guard keyEngineApproved || job.revision.sha == Revision.recommended.sha else {
+                throw FlexError("Approve key access for this NxNative revision from the queue.")
+            }
+            try await Engine(paths: paths).verifyCheckout(job.revision, using: session)
+            do {
+                _ = try await session.run("/usr/bin/git", ["diff", "--quiet", "HEAD", "--"], directory: engine)
+            } catch {
+                if session.cancelled { throw CancellationError() }
+                throw FlexError("Restore the approved NxNative checkout before building with a key.")
+            }
+            let help = try await session.run(python.path, [script.path, "--help"], directory: engine)
+            guard help.contains("--keys") else { throw FlexError("This NxNative revision does not support managed keys.") }
         }
         status("Checking build tools")
         try await verifyTools(job.options.platform, session)
@@ -182,14 +272,13 @@ struct Builder {
         defer {
             let fullLogs = work.appendingPathComponent("logs")
             let lastLogs = paths.logs.appendingPathComponent("\(job.id)-engine")
-            if fm.fileExists(atPath: fullLogs.path) {
+            if keyID == nil, fm.fileExists(atPath: fullLogs.path) {
                 try? fm.createDirectory(at: paths.logs, withIntermediateDirectories: true)
                 try? fm.removeItem(at: lastLogs)
                 try? fm.moveItem(at: fullLogs, to: lastLogs)
             }
             try? journal.clearAttempt(job)
         }
-        let sources = try Self.sourceURLs(job.inputs)
         try await checkSpace(sources, work: root, export: destination, using: session)
         let input = try await stageInputs(sources, root: root, using: session)
         if job.options.platform == .mac {
@@ -201,13 +290,12 @@ struct Builder {
         let suffix = job.options.platform == .mobile ? "ipa" : "app"
         let stagedProduct = staging.appendingPathComponent(job.name).appendingPathExtension(suffix)
         var args = [
-            engine.appendingPathComponent("scripts/build_ipa_from_nsp.py").path, input.path,
+            script.path, input.path,
             "--work-dir", work.path, "--romfs", "bundle", "--progress", "json",
             "--app-name", job.name, "--language", job.options.language.rawValue,
             job.options.showFPS ? "--show-fps" : "--no-show-fps",
             job.options.motion ? "--motion" : "--no-motion"
         ]
-        if !job.options.key.isEmpty { args += ["--keys", job.options.key] }
         var overrides: [String] = []
         for setting in AdvancedSetting.settings where setting.target == nil || setting.target == job.options.platform {
             if let value = job.options.advanced?[setting.id], setting.permits(value) {
@@ -240,11 +328,8 @@ struct Builder {
                      "--xcode-workspace", root.appendingPathComponent("NxNative.xcworkspace").path]
         }
         status("Building game")
-        _ = try await session.run(python.path, args, directory: root,
-                                  environment: ["DM_COPY_ROMFS": "YES"], check: {
-                                      try Self.checkRemainingSpace(at: root)
-                                      try Self.checkRemainingSpace(at: staging)
-                                  }, line: line)
+        try await runEngine(python: python, arguments: args, root: root, staging: staging,
+                            keyID: keyID, session: session, line: line)
 
         var signedApp: URL?
         var proof: ArtifactProof?
@@ -293,6 +378,50 @@ struct Builder {
         }
     }
 
+    func runEngine(
+        python: URL, arguments: [String], root: URL, staging: URL, keyID: UUID?,
+        session: CommandSession, line: @escaping (String) -> Void
+    ) async throws {
+        let check = {
+            try Self.checkRemainingSpace(at: root)
+            try Self.checkRemainingSpace(at: staging)
+        }
+        let environment = ["DM_COPY_ROMFS": "YES"]
+        guard let keyID else {
+            _ = try await session.run(python.path, arguments, directory: root,
+                                      environment: environment, check: check, line: line)
+            return
+        }
+        let vault = self.vault
+        let data = try await Task.detached { try vault.read(keyID) }.value
+        guard let data else { throw FlexError("The selected key is missing from Keychain.") }
+        if session.cancelled { throw CancellationError() }
+        let lease = KeyUse(cache: paths.cache)
+        let use = try lease.begin()
+        let command = ["-c", KeyUse.supervisor, use.path, String(ProcessInfo.processInfo.processIdentifier),
+                       String(data.count), python.path] + arguments
+        var failure: Error?
+        do {
+            _ = try await session.run("/usr/bin/python3", command, directory: root,
+                                      environment: environment, captureOutput: false, input: data, check: check) { raw in
+                guard raw.first == "{",
+                      let event = try? JSONDecoder().decode(BuildProgress.self, from: Data(raw.utf8)),
+                      ["stage", "step", "progress", "stage_end"].contains(event.ev),
+                      let sanitized = try? JSONEncoder().encode(BuildProgress(
+                        ev: event.ev, name: nil, k: event.k, n: event.n, step: nil,
+                        frac: event.frac, eta: event.eta
+                      )) else { return }
+                line(String(decoding: sanitized, as: UTF8.self))
+            }
+        } catch {
+            failure = session.cancelled ? CancellationError() :
+                FlexError("NxNative could not build with the selected key version and game files.")
+        }
+        do { try lease.finish(use) }
+        catch { throw failure ?? error }
+        if let failure { throw failure }
+    }
+
     static func sourceURLs(_ inputs: [String]) throws -> [URL] {
         let fm = FileManager.default
         guard let first = inputs.first else { throw FlexError("Choose game files or a game folder.") }
@@ -300,12 +429,22 @@ struct Builder {
         if inputs.count == 1, fm.fileExists(atPath: first, isDirectory: &isDirectory), isDirectory.boolValue {
             let contents = try fm.contentsOfDirectory(at: URL(fileURLWithPath: first), includingPropertiesForKeys: nil,
                                                       options: .skipsHiddenFiles)
+            let encrypted = try contents.filter { url in
+                let ext = url.pathExtension.lowercased()
+                guard ext != "nup", packages.contains(ext) else { return false }
+                let target = try url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                if target.isSymbolicLink == true {
+                    throw FlexError("Invalid game file: \(url.lastPathComponent)")
+                }
+                guard target.isRegularFile == true else { return false }
+                guard fm.isReadableFile(atPath: url.path) else { throw FlexError("Invalid game file: \(url.lastPathComponent)") }
+                return true
+            }
+            if !encrypted.isEmpty { return encrypted }
             let packageFiles = contents.filter {
-                packages.contains($0.pathExtension.lowercased()) && fm.isReadableFile(atPath: $0.path)
+                $0.pathExtension.lowercased() == "nup" && fm.isReadableFile(atPath: $0.path)
                     && (try? $0.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
             }
-            let encrypted = packageFiles.filter { $0.pathExtension.lowercased() != "nup" }
-            if !encrypted.isEmpty { return encrypted }
             if packageFiles.count == 1 { return packageFiles }
             if packageFiles.count > 1 { throw FlexError("Choose one NUP at a time.") }
             let dumpNames: Set<String> = ["base", "updates", "dlc", "exefs", "romfs",

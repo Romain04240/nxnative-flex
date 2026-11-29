@@ -28,8 +28,9 @@ struct FlexPaths {
 
     init(support: URL? = nil, cache: URL? = nil) {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        self.support = support ?? home.appendingPathComponent("Library/Application Support/NXNative Flex")
-        self.cache = cache ?? home.appendingPathComponent("Library/Caches/net.romain04240.nxnativeflex")
+        let development = KeychainKeys.hasOfficialIdentity ? "" : " Development"
+        self.support = support ?? home.appendingPathComponent("Library/Application Support/NXNative Flex" + development)
+        self.cache = cache ?? home.appendingPathComponent("Library/Caches/net.romain04240.nxnativeflex" + development)
     }
 
     var config: URL { support.appendingPathComponent("configuration.json") }
@@ -113,10 +114,7 @@ struct Engine {
         }
 
         status("Checking revision")
-        let sha = try await session.run(git, ["rev-parse", "HEAD"], directory: checkout)
-        guard sha.trimmingCharacters(in: .whitespacesAndNewlines) == revision.sha else {
-            throw FlexError("Checkout does not match \(revision.short)")
-        }
+        try await verifyCheckout(revision, using: session)
 
         status("Preparing Python")
         if !fm.isExecutableFile(atPath: python.path) {
@@ -139,7 +137,7 @@ struct Engine {
 
         status("Validating NxNative")
         let help = try await session.run(python.path, [builder.path, "--help"], directory: checkout)
-        let required = ["--platform", "--prepare-xcode", "--romfs", "--progress", "--work-dir", "--language"]
+        let required = ["--platform", "--prepare-xcode", "--romfs", "--progress", "--work-dir", "--language", "--keys"]
         guard required.allSatisfy(help.contains) else {
             throw FlexError("Unsupported NxNative command interface (\(revision.short))")
         }
@@ -148,6 +146,13 @@ struct Engine {
         let selected = EngineSelection(active: revision, previous: previous.active)
         try save(selected)
         return selected
+    }
+
+    func verifyCheckout(_ revision: Revision, using session: CommandSession) async throws {
+        let sha = try await session.run(git, ["rev-parse", "HEAD"], directory: paths.checkout(revision.sha))
+        guard sha.trimmingCharacters(in: .whitespacesAndNewlines) == revision.sha else {
+            throw FlexError("The installed NxNative checkout does not match the selected revision.")
+        }
     }
 
     func systemPython(_ session: CommandSession) async throws -> String {
