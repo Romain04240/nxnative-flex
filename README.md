@@ -4,6 +4,14 @@ NXNative Flex is a macOS front end for [NxNative](https://github.com/seedds/nxna
 
 The interface starts in English. You can choose French, Italian, Spanish, Portuguese, or German from the language menu. Your language and build preferences are restored when you reopen Flex.
 
+## Screenshots
+
+![Prepare a game build with platform, game language, and export settings](docs/screenshots/build-a-game.png)
+
+| Import an IPA | Manage NxNative versions |
+| --- | --- |
+| <img src="docs/screenshots/import-ipa.png" width="420" alt="IPA import with separate sections for physical devices and simulators"> | <img src="docs/screenshots/engine-menu.png" width="420" alt="Engine menu showing the installed revision, update check, and option to install a specific commit"> |
+
 ## Get started
 
 1. Run `Scripts/build-app.sh`, then open `.build/NXNative Flex.app`.
