@@ -1,0 +1,560 @@
+import AppKit
+import Foundation
+import Darwin
+
+private final class LineLog {
+    private let handle: FileHandle
+
+    init(_ url: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: url.path) { try Data().write(to: url) }
+        handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+    }
+
+    func append(_ text: String) {
+        try? handle.write(contentsOf: Data((text + "\n").utf8))
+    }
+
+    deinit { try? handle.close() }
+}
+
+private final class ConfigurationLease {
+    private let descriptor: Int32
+
+    init(directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("configuration.lock")
+        let descriptor = open(file.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            let cause = errno
+            close(descriptor)
+            if cause == EWOULDBLOCK { throw FlexError("NXNative Flex is already using this configuration.") }
+            throw POSIXError(POSIXErrorCode(rawValue: cause) ?? .EIO)
+        }
+        self.descriptor = descriptor
+    }
+
+    deinit { close(descriptor) }
+}
+
+struct QueueOutcome {
+    private var completed = 0
+    private var incomplete = 0
+    private var failed = 0
+
+    mutating func include(_ job: Job?) {
+        guard let job, job.state == .finished else {
+            if job?.state != .cancelled { failed += 1 }
+            return
+        }
+        if job.installed == false { incomplete += 1 } else { completed += 1 }
+    }
+
+    var parts: [(String, Int)] {
+        [
+            (completed == 1 ? "completed task" : "completed tasks", completed),
+            (incomplete == 1 ? "incomplete installation" : "incomplete installations", incomplete),
+            (failed == 1 ? "error" : "errors", failed)
+        ].filter { $0.1 > 0 }
+    }
+}
+
+@MainActor
+final class FlexStore: ObservableObject {
+    @Published private(set) var configuration = Configuration()
+    @Published private(set) var engine = EngineSelection()
+    @Published private(set) var revisions: [Revision] = []
+    @Published private(set) var devices: [Device] = []
+    @Published private(set) var simulators: [Simulator] = []
+    @Published private(set) var devicesScanned = false
+    @Published private(set) var simulatorsScanned = false
+    @Published private(set) var queueOutcome: QueueOutcome?
+    @Published private(set) var deferredExports: [DeferredExport] = []
+    @Published private(set) var recoveredExport: URL?
+    @Published private(set) var configurationError: String?
+    @Published private(set) var teams: [String] = []
+    @Published private(set) var ipaPreview: IPAMetadata?
+    @Published private(set) var ipaSource: URL?
+    private var environmentChecked = false
+    @Published private(set) var busy = false
+    @Published private(set) var queueRunning = false
+    @Published private(set) var status = ""
+    @Published private(set) var progress: BuildProgress?
+    @Published private(set) var error: String?
+    @Published private(set) var activeJob: UUID?
+    @Published private(set) var canWriteConfiguration = true
+
+    private var configurationLease: ConfigurationLease?
+    let paths: FlexPaths
+    private var manager: Engine { Engine(paths: paths) }
+    private var builder: Builder { Builder(paths: paths) }
+    private var session: CommandSession?
+    private var generation: UUID?
+    var options: BuildOptions { configuration.options }
+    var engineLog: URL { paths.logs.appendingPathComponent("Moteur.log") }
+
+    init(paths: FlexPaths = FlexPaths()) {
+        self.paths = paths
+        do {
+            configurationLease = try ConfigurationLease(directory: paths.support)
+        } catch {
+            canWriteConfiguration = false
+            configurationError = error.localizedDescription
+            return
+        }
+        let journal = ExportJournal(paths: paths)
+        do {
+            try journal.clearReinstalls()
+            try journal.clearDeferredAttempts()
+        } catch { self.error = error.localizedDescription }
+        deferredExports = journal.deferredExports()
+        do {
+            if FileManager.default.fileExists(atPath: paths.config.path) {
+                configuration = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: paths.config))
+                var recovered = configuration
+                for index in recovered.jobs.indices {
+                    if recovered.jobs[index].state == .running {
+                        recovered.jobs[index].state = .interrupted
+                    }
+                    do { try journal.clearAttempt(recovered.jobs[index]) }
+                    catch { self.error = error.localizedDescription }
+                }
+                if recovered.jobs.map(\.state) != configuration.jobs.map(\.state) { save(recovered) }
+            }
+        } catch {
+            canWriteConfiguration = false
+            configurationError = error.localizedDescription
+        }
+        do { engine = try manager.selection() } catch { self.error = error.localizedDescription }
+    }
+
+    private func save(_ next: Configuration) {
+        guard canWriteConfiguration else { return }
+        do {
+            try FileManager.default.createDirectory(at: paths.support, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(next).write(to: paths.config, options: .atomic)
+            configuration = next
+        } catch {
+            canWriteConfiguration = false
+            configurationError = error.localizedDescription
+        }
+    }
+
+    func updateOptions(_ options: BuildOptions) {
+        var next = configuration
+        next.options = options
+        save(next)
+    }
+
+    func addKey(_ url: URL) {
+        guard FileManager.default.isReadableFile(atPath: url.path),
+              (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            error = "Choose a readable prod.keys file."
+            return
+        }
+        var next = configuration
+        if !next.keys.contains(url.path) { next.keys.append(url.path) }
+        next.options.key = url.path
+        save(next)
+    }
+
+    func removeSelectedKey() {
+        var next = configuration
+        next.keys.removeAll { $0 == next.options.key }
+        next.options.key = ""
+        save(next)
+    }
+
+    func saveProfile(_ name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        var next = configuration
+        if let index = next.profiles.firstIndex(where: { $0.name == name }) {
+            let id = next.profiles[index].id
+            next.profiles[index] = Profile(id: id, name: name, options: options)
+        } else {
+            next.profiles.append(Profile(name: name, options: options))
+        }
+        save(next)
+    }
+
+    func deleteProfile(_ profile: Profile) {
+        var next = configuration
+        next.profiles.removeAll { $0.id == profile.id }
+        save(next)
+    }
+
+    func logURL(_ job: Job) -> URL { paths.logs.appendingPathComponent("\(job.id).log") }
+    func dismissError() { error = nil }
+    func warnQuit() { error = "Wait for the current operation to finish before quitting." }
+
+    private func operate(_ message: String, perform: @escaping @MainActor (CommandSession, UUID) async throws -> Void) {
+        guard !busy else { return }
+        let token = UUID()
+        let session = CommandSession()
+        busy = true
+        status = message
+        progress = nil
+        queueOutcome = nil
+        error = nil
+        generation = token
+        self.session = session
+        Task {
+            do {
+                try await perform(session, token)
+            } catch is CancellationError {
+                status = "Cancelled"
+            } catch {
+                self.error = error.localizedDescription
+                status = "Failed"
+            }
+            generation = nil
+            self.session = nil
+            activeJob = nil
+            progress = nil
+            busy = false
+            queueRunning = false
+        }
+    }
+
+    private func show(_ message: String, token: UUID) {
+        guard generation == token else { return }
+        status = message
+        progress = nil
+    }
+
+    func install(_ revision: Revision) {
+        guard canWriteConfiguration else { return }
+        operate("Checking revision") { session, token in
+            let log = try LineLog(self.engineLog)
+            log.append("\(Date()) \(revision.sha)")
+            self.engine = try await self.manager.install(revision, using: session, status: { value in
+                DispatchQueue.main.async { self.show(value, token: token) }
+            }, log: log.append)
+            self.status = "Engine ready"
+        }
+    }
+
+    func checkUpdates() {
+        operate("Checking GitHub") { session, _ in
+            self.revisions = try await self.manager.recent(session)
+            self.status = "Revisions loaded"
+        }
+    }
+
+    func refreshDevices() {
+        operate("Looking for devices") { session, _ in
+            self.devices = try await self.builder.devices(session)
+            self.devicesScanned = true
+            if let simulators = try? await Destinations.simulators(using: session) {
+                self.simulators = simulators
+                self.simulatorsScanned = true
+            }
+            self.status = self.devices.isEmpty ? "No connected device" : "Devices refreshed"
+        }
+    }
+
+    func detectTeams() {
+        operate("Finding Apple teams") { session, _ in
+            self.teams = Array(Set(try await AppleIdentity.available(using: session).map(\.team))).sorted()
+            if self.options.team.isEmpty, self.teams.count == 1, let team = self.teams.first {
+                var options = self.options
+                options.team = team
+                self.updateOptions(options)
+            }
+            self.status = self.teams.isEmpty ? "No local Apple Development identity" : ""
+        }
+    }
+
+    func detectTeamsOnLaunch() {
+        guard !environmentChecked else { return }
+        environmentChecked = true
+        detectTeams()
+    }
+
+    func inspectIPA(_ url: URL) {
+        guard !busy else { return }
+        ipaPreview = nil
+        ipaSource = url
+        operate("Checking IPA") { session, _ in
+            self.ipaPreview = try await self.builder.inspectImport(url, using: session)
+            self.status = "IPA analyzed"
+        }
+    }
+
+    func addImport(profile: URL?) -> Bool {
+        guard canWriteConfiguration, !busy, let url = ipaSource, let info = ipaPreview else { return false }
+        guard let device = options.device else {
+            error = "Choose a physical iPhone or iPad."
+            return false
+        }
+        let xcodeArchive = url.pathExtension.lowercased() == "xcarchive"
+        if profile == nil, !xcodeArchive, !info.hasProfile {
+            error = "Choose a provisioning profile to sign this IPA."
+            return false
+        }
+        var settings = BuildOptions(platform: .mobile, destination: options.destination, team: "", device: device)
+        settings.team = profile == nil && !xcodeArchive ? "" : options.team.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard (profile == nil && !xcodeArchive) || settings.team.range(of: #"^[A-Z0-9]{10}$"#, options: .regularExpression) != nil else {
+            error = "Enter the 10-character Apple development Team ID from Xcode."
+            return false
+        }
+        var directory: ObjCBool = false
+        let fm = FileManager.default
+        guard !settings.destination.isEmpty,
+              fm.fileExists(atPath: settings.destination, isDirectory: &directory), directory.boolValue,
+              fm.isWritableFile(atPath: settings.destination) else {
+            error = "Choose a writable export folder."
+            return false
+        }
+        let forbidden = CharacterSet(charactersIn: "/:").union(.controlCharacters)
+        let stem = String(info.name.components(separatedBy: forbidden).joined(separator: " ").prefix(100))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = stem.isEmpty || stem == "." || stem == ".." ? "IPA" : stem
+        var job = Job(id: UUID(), name: name, inputs: [url.path], options: settings,
+                      revision: .recommended, state: .waiting)
+        job.importedIPA = IPARequest(identifier: info.identifier, profile: profile?.path, digest: info.digest, unpackedSize: info.unpackedSize)
+        var next = configuration
+        next.jobs.append(job)
+        save(next)
+        guard canWriteConfiguration else { return false }
+        operate("Checking IPA") { session, token in
+            await self.run(job, session: session, token: token)
+            var outcome = QueueOutcome()
+            outcome.include(self.configuration.jobs.first { $0.id == job.id })
+            self.finishQueue(outcome, session: session)
+        }
+        return true
+    }
+
+    func addJob(name: String, inputs: [URL]) -> Bool {
+        guard canWriteConfiguration else { return false }
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != ".", name != "..", name.utf8.count <= 180,
+              name.rangeOfCharacter(from: CharacterSet(charactersIn: "/:").union(.controlCharacters)) == nil else {
+            error = "Enter a valid name for the game."
+            return false
+        }
+        guard let active = engine.active else {
+            error = "Install NxNative before preparing a game."
+            return false
+        }
+        do {
+            var options = self.options
+            options.team = options.team.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            options.bundleIdentifier = options.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if options.platform == .mac { options.device = nil }
+            let files = inputs.map(\.path)
+            try Builder.validate(inputs: files, options: options)
+            var next = configuration
+            next.jobs.append(Job(id: UUID(), name: name, inputs: files, options: options,
+                                 revision: active, state: .waiting))
+            save(next)
+            return canWriteConfiguration
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    func removeJob(_ id: UUID, discardMissingExport: Bool = false) {
+        guard canWriteConfiguration, activeJob != id, let job = configuration.jobs.first(where: { $0.id == id }) else { return }
+        let journal = ExportJournal(paths: paths)
+        if discardMissingExport {
+            operate("Removing queue task") { session, _ in
+                self.activeJob = id
+                try await Task.detached(priority: .userInitiated) {
+                    try journal.detachUnresolvedExport(job, using: session)
+                }.value
+                self.forgetJob(id)
+                self.deferredExports = journal.deferredExports()
+                if self.canWriteConfiguration { self.status = "Queue task removed" }
+            }
+            return
+        }
+        if job.artifact != nil { journal.acknowledge(job) }
+        do {
+            guard !journal.hasPendingExport(job) else {
+                throw FlexError("Recover the pending export before removing this job.")
+            }
+            try journal.clearAttempt(job)
+            forgetJob(id)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func forgetJob(_ id: UUID) {
+        var next = configuration
+        next.jobs.removeAll { $0.id == id }
+        save(next)
+    }
+
+    func recoverDeferredExport(_ id: UUID, at directory: URL? = nil) {
+        guard canWriteConfiguration, deferredExports.contains(where: { $0.id == id }) else { return }
+        let journal = ExportJournal(paths: paths)
+        operate("Recovering export") { session, _ in
+            self.recoveredExport = try await Task.detached(priority: .userInitiated) {
+                try journal.recoverDeferred(id, at: directory, using: session)
+            }.value
+            self.deferredExports = journal.deferredExports()
+            self.status = "Export recovered"
+        }
+    }
+
+    func forgetDeferredExport(_ id: UUID) {
+        guard canWriteConfiguration, !busy, deferredExports.contains(where: { $0.id == id }) else { return }
+        let journal = ExportJournal(paths: paths)
+        do {
+            try journal.forgetDeferred(id)
+            deferredExports = journal.deferredExports()
+            dismissError()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func hasUnresolvedExport(_ job: Job) -> Bool { ExportJournal(paths: paths).hasUnresolvedExport(job) }
+
+    func retry(_ id: UUID) {
+        setJob(id) {
+            guard [.failed, .cancelled, .interrupted].contains($0.state) else { return }
+            $0.state = .waiting
+            $0.detail = nil
+        }
+    }
+
+    private func setJob(_ id: UUID, update: (inout Job) -> Void) {
+        guard let index = configuration.jobs.firstIndex(where: { $0.id == id }) else { return }
+        var next = configuration
+        update(&next.jobs[index])
+        save(next)
+    }
+
+    func startQueue() {
+        guard canWriteConfiguration, !busy, configuration.jobs.contains(where: { $0.state == .waiting }) else { return }
+        queueRunning = true
+        operate("Checking build tools") { session, token in
+            var outcome = QueueOutcome()
+            while !session.cancelled, self.canWriteConfiguration,
+                  let job = self.configuration.jobs.first(where: { $0.state == .waiting }) {
+                await self.run(job, session: session, token: token)
+                outcome.include(self.configuration.jobs.first { $0.id == job.id })
+            }
+            self.finishQueue(outcome, session: session)
+        }
+    }
+
+    private func finishQueue(_ outcome: QueueOutcome, session: CommandSession) {
+        queueOutcome = session.cancelled ? nil : outcome
+        status = session.cancelled ? "Cancelled" : "Queue finished"
+    }
+
+    private func run(_ job: Job, session: CommandSession, token: UUID) async {
+        activeJob = job.id
+        setJob(job.id) { $0.state = .running }
+        guard canWriteConfiguration else { return }
+        do {
+            let log = try LineLog(logURL(job))
+            log.append("\(Date()) \(job.name) \(job.revision.sha)")
+            let journal = ExportJournal(paths: paths)
+            let recovered = try await Task.detached(priority: .userInitiated) {
+                try journal.recover(job, using: session)
+            }.value
+            if let artifact = recovered {
+                try recordExport(artifact, proof: try journal.proof(for: job), for: job)
+                journal.acknowledge(job)
+                try? journal.clearAttempt(job)
+                setJob(job.id) {
+                    $0.state = .finished
+                    $0.installed = job.options.device == nil ? nil : false
+                }
+                activeJob = nil
+                return
+            }
+            let onStatus: (String) -> Void = { value in
+                DispatchQueue.main.async {
+                    if self.activeJob == job.id { self.show(value, token: token) }
+                }
+            }
+            let onPublish: (URL, ArtifactProof?) async throws -> Void = { artifact, proof in
+                try self.recordExport(artifact, proof: proof, for: job)
+            }
+            let onLine: (String) -> Void = { line in
+                log.append(line)
+                guard line.first == "{",
+                      let event = try? JSONDecoder().decode(BuildProgress.self, from: Data(line.utf8)),
+                      ["stage", "step", "progress", "stage_end"].contains(event.ev) else { return }
+                DispatchQueue.main.async {
+                    guard self.generation == token, self.activeJob == job.id else { return }
+                    self.progress = event
+                }
+            }
+            let result: BuildResult
+            if let request = job.importedIPA {
+                result = try await builder.importIPA(job, request: request, session: session,
+                                                     status: onStatus, didPublish: onPublish, line: onLine)
+            } else {
+                result = try await builder.build(job, session: session,
+                                                 status: onStatus, didPublish: onPublish, line: onLine)
+            }
+            setJob(job.id) {
+                $0.state = .finished
+                $0.artifact = result.artifact.path
+                $0.installed = result.installed
+                if result.installed == true { $0.installedDevice = job.options.device }
+                $0.detail = result.installationError
+            }
+        } catch {
+            setJob(job.id) {
+                $0.state = $0.artifact != nil ? .finished : (session.cancelled ? .cancelled : .failed)
+                $0.detail = session.cancelled ? nil : error.localizedDescription
+            }
+        }
+        activeJob = nil
+        progress = nil
+    }
+
+    private func recordExport(_ artifact: URL, proof: ArtifactProof?, for job: Job) throws {
+        setJob(job.id) {
+            $0.artifact = artifact.path
+            $0.artifactProof = proof
+            $0.installed = job.options.device == nil ? nil : false
+        }
+        guard canWriteConfiguration else { throw FlexError("The export is safe, but the queue could not be saved.") }
+    }
+
+    func installExport(_ job: Job, on device: Device) {
+        guard canWriteConfiguration, let artifact = job.artifact else { return }
+        operate("Installing on device") { session, _ in
+            let log = try LineLog(self.logURL(job))
+            self.activeJob = job.id
+            self.setJob(job.id) { $0.state = .running; $0.detail = nil }
+            guard self.canWriteConfiguration else { return }
+            do {
+                try await self.builder.reinstall(job, artifact: URL(fileURLWithPath: artifact),
+                                                 device: device, using: session, line: log.append)
+                self.setJob(job.id) { $0.state = .finished; $0.installed = true; $0.installedDevice = device; $0.detail = nil }
+                self.status = "Installed on device"
+            } catch {
+                log.append(error.localizedDescription)
+                let summary = Builder.installationFailure(error)
+                self.setJob(job.id) {
+                    $0.state = .finished
+                    if $0.installed != true { $0.installed = false }
+                    $0.detail = summary
+                }
+                throw FlexError(summary)
+            }
+        }
+    }
+
+    func stop() { session?.cancel() }
+
+    func showInFinder(_ path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+}
