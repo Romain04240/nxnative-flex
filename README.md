@@ -1,5 +1,11 @@
 # NXNative Flex
 
+![NXNative Flex engine version menu](docs/screenshots/engine-menu.png)
+
+**En français :** interface macOS pour NxNative, avec file de projets, profils réutilisables et gestion des versions du moteur.
+
+[← All projects / Tous les projets](https://github.com/Romain04240)
+
 NXNative Flex is a macOS front end for [NxNative](https://github.com/seedds/nxnative). Build game ports for Mac, iPhone, and iPad, queue multiple projects, and export to a folder you choose. You can also import a signed IPA or an Xcode archive and install it on a compatible device.
 
 The interface starts in English. You can choose French, Italian, Spanish, Portuguese, or German from the language menu. Your language and build preferences are restored when you reopen Flex.
@@ -8,9 +14,9 @@ The interface starts in English. You can choose French, Italian, Spanish, Portug
 
 ![Prepare a game build with platform, game language, and export settings](docs/screenshots/build-a-game.png)
 
-| Import an IPA | Manage NxNative versions |
-| --- | --- |
-| <img src="docs/screenshots/import-ipa.png" width="420" alt="IPA import with separate sections for physical devices and simulators"> | <img src="docs/screenshots/engine-menu.png" width="420" alt="Engine menu showing the installed revision, update check, and option to install a specific commit"> |
+**Import an IPA**
+
+<img src="docs/screenshots/import-ipa.png" width="420" alt="IPA import with separate sections for physical devices and simulators">
 
 ## Get started
 
