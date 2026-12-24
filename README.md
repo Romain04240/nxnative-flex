@@ -69,3 +69,11 @@ Set `FLEX_SMOKE_FAIL_SECOND_MOUNT=1` to force a mounting error after v1 has stor
 ## Credits
 
 Powered by [NxNative, by seedds and its contributors](https://github.com/seedds/nxnative).
+
+## Branch protection
+
+To prevent accidental changes, the main branch is protected: updates go through a pull request, and deletion or force-pushing is blocked. This is a safety measure only. It does not change the project's terms, access to the repository, or anyone's ability to propose contributions.
+
+## Protection de la branche principale
+
+Pour éviter les erreurs accidentelles, la branche principale est protégée : les modifications passent par une pull request, et sa suppression ou la réécriture forcée de son historique sont bloquées. C'est uniquement une mesure de sécurité. Elle ne modifie ni les conditions du projet, ni l'accès au dépôt, ni la possibilité pour chacun de proposer des contributions.
