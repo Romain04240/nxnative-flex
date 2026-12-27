@@ -4,6 +4,8 @@
 
 **En français :** interface macOS pour NxNative, avec file de projets, profils réutilisables et gestion des versions du moteur.
 
+[**Download NXNative Flex for macOS / Télécharger**](https://github.com/Romain04240/nxnative-flex/releases/tag/v0.2.0) · Apple silicon · macOS 14+ · Release notes and SHA-256 checksum
+
 [← All projects / Tous les projets](https://github.com/Romain04240)
 
 NXNative Flex is a macOS front end for [NxNative](https://github.com/seedds/nxnative). Build game ports for Mac, iPhone, and iPad, queue multiple projects, and export to a folder you choose. You can also import a signed IPA or an Xcode archive and install it on a compatible device.
